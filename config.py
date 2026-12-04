@@ -234,10 +234,10 @@ class DesktopPetConfig(BaseConfig):
         )
         interval: int = Field(
             default=300,
-            description="截图间隔（秒，最小 5）",
+            description="截图间隔（秒，最小 60）",
             label="截图间隔",
             tag="timer",
-            ge=5,
+            ge=60,
         )
         vlm_prompt: str = Field(
             default="请描述当前屏幕画面中用户可能在做什么，以便桌宠决定是否主动搭话。",
@@ -289,6 +289,22 @@ class DesktopPetConfig(BaseConfig):
             tag="performance",
             ge=1.0,
             le=5.0,
+        )
+        vlm_max_image_side: int = Field(
+            default=1568,
+            description="送给识图模型的图片单边上限（像素），超出等比缩小；多数视觉模型在 1568 附近分辨率最佳",
+            label="识图图片边长上限",
+            tag="performance",
+            ge=256,
+            le=4096,
+        )
+        vlm_max_image_bytes: int = Field(
+            default=4 * 1024 * 1024,
+            description="送给识图模型的图片编码后字节上限，超出自动缩放/转 JPEG，避免请求被服务端丢弃",
+            label="识图图片体积上限",
+            tag="performance",
+            ge=256 * 1024,
+            le=32 * 1024 * 1024,
         )
         # ── 多帧连拍 + 变化筛选 + 拼图 ──
         burst_enabled: bool = Field(
@@ -386,6 +402,15 @@ class DesktopPetConfig(BaseConfig):
             default=False,
             description="收到新的 bot 回复时是否清空未播完的语音队列（开启即打断当前播报）",
             label="新回复打断播报",
+            tag="ai",
+        )
+        auto_synthesize_text: bool = Field(
+            default=True,
+            description=(
+                "文字回复是否自动合成语音（桌宠内置 TTS）。关闭后只播放模型主动调用"
+                " TTS 工具产生的语音，避免与工具调用的语音重复或冲突"
+            ),
+            label="文字自动转语音",
             tag="ai",
         )
 

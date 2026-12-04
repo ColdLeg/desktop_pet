@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import queue
 import threading
+import time
 from collections import deque
 from typing import Any
 
@@ -172,6 +173,15 @@ class DesktopPetAdapter(BaseAdapter):
 
         # --- 清屏防竞态锁（保证 clear_stream_context 完成后 get_stream_messages 才执行） ---
         self._context_clear_lock: asyncio.Lock | None = None
+
+        # --- 清屏纪元（跨线程递增） ---
+        # GUI 线程点清屏时 +1，所有进行中的历史回读在入队前比对纪元，
+        # 过期结果直接丢弃——防止清屏前发起的 fetch 把旧消息塞回窗口。
+        self._history_epoch: int = 0
+        self._history_epoch_lock = threading.Lock()
+        # 本进程内最后一次清屏的时间戳：即使核心侧清屏标记未生效，
+        # 也不会把此时间点之前的消息渲染回聊天窗口（仅影响展示，不影响记忆）。
+        self._history_clear_ts: float = 0.0
 
         # --- 服务 ---
         self._day_night_service: Any = None
@@ -586,6 +596,24 @@ class DesktopPetAdapter(BaseAdapter):
                 and self._voice_input_service.running
             )
 
+            # 主动截屏（菜单栏 / 聊天窗口按钮）：与定时监控解耦，点击即截
+            def _request_manual_screenshot() -> None:
+                try:
+                    svc = self._screen_watcher_service
+                    if svc is None:
+                        logger.warning("screen_watcher not started, screenshot ignored")
+                        return
+                    if self._loop is None:
+                        return
+                    self._loop.call_soon_threadsafe(
+                        self._loop.create_task, svc.capture_now()
+                    )
+                    logger.info("Manual screenshot requested")
+                except Exception:
+                    logger.exception("Failed to trigger manual screenshot")
+
+            tray_manager.action_screenshot.connect(_request_manual_screenshot)
+
             # 连接聊天窗口打开信号（显示前先定位）
             def _position_and_show_chat() -> None:
                 # 若启用持久化偏移且偏移非零，按 pet_global + offset 定位
@@ -626,10 +654,22 @@ class DesktopPetAdapter(BaseAdapter):
 
             chat_window.message_sent.connect(_on_message_sent)
 
-            # 连接清屏信号 -> 排空 out_queue 中的 load_chat_history + 异步清除 AI 对话上下文
+            # 连接清屏信号 -> 递增纪元 + 排空 out_queue 中的 load_chat_history + 异步清除上下文
             def _on_clear_context_requested() -> None:
-                """清屏请求：排空 out_queue 中待处理的 load_chat_history，再异步清除上下文。"""
-                # 排空 out_queue 中的 load_chat_history（防止清屏后旧消息通过队列重现）
+                """清屏请求：作废进行中的历史回读并清除对话上下文。
+
+                三重保护（缺一不可）：
+                1. 递增 ``_history_epoch`` —— 清屏前发起的 fetch 拿到结果后
+                   比对纪元，发现已过期则直接丢弃，不再入队；
+                2. 排空 out_queue 中已排队的 ``load_chat_history``；
+                3. 清空 chat_window 现有气泡（空列表下发前先清掉）。
+                """
+                with self._history_epoch_lock:
+                    self._history_epoch += 1
+                    epoch = self._history_epoch
+                self._history_clear_ts = time.time()
+
+                # 排空 out_queue 中待处理的 load_chat_history
                 drained: list[dict[str, Any]] = []
                 while True:
                     try:
@@ -640,11 +680,22 @@ class DesktopPetAdapter(BaseAdapter):
                         break
                 for msg in drained:
                     self._out_queue.put(msg)
+
+                # 立即让窗口清空（不依赖后续空列表下发）
+                self._out_queue.put({
+                    "action": "load_chat_history",
+                    "messages": [],
+                    "epoch": epoch,
+                })
+
                 # 异步清除上下文
                 self._loop.call_soon_threadsafe(
-                    asyncio.create_task, self._handle_clear_context()
+                    asyncio.create_task, self._handle_clear_context(epoch)
                 )
             chat_window.clear_context_requested.connect(_on_clear_context_requested)
+
+            # 聊天窗口里的「截图」按钮：复用同一套主动截屏逻辑
+            chat_window.screenshot_requested.connect(_request_manual_screenshot)
 
             # 聊天窗口可见性变化 -> 同步适配器 + 触发历史回读 + 加速 pet 输出
             def _on_visibility_changed(visible: bool) -> None:
@@ -793,7 +844,17 @@ class DesktopPetAdapter(BaseAdapter):
                         voice_bytes=msg.get("voice_bytes", b"") or b"",
                     )
                 elif action == "load_chat_history":
-                    chat_window.load_history(msg.get("messages", []))
+                    msg_epoch = int(msg.get("epoch", -1))
+                    with self._history_epoch_lock:
+                        current_epoch = self._history_epoch
+                    # 清屏后到达的旧回读直接丢弃（双保险：入队侧已挡一次）
+                    if msg_epoch >= 0 and msg_epoch != current_epoch:
+                        logger.debug(
+                            f"Drop stale load_chat_history in GUI "
+                            f"(epoch {msg_epoch} != {current_epoch})"
+                        )
+                    else:
+                        chat_window.load_history(msg.get("messages", []))
                 elif action == "take_screenshot":
                     self._handle_take_screenshot(pet_window, msg.get("seq", 0))
                 elif action == "play_tts":
@@ -1269,8 +1330,14 @@ class DesktopPetAdapter(BaseAdapter):
         """把 message_segment 中 voice 段的 data 解码为音频字节。
 
         支持的输入：
+        - data URL: "data:audio/wav;base64,XXXX"
+        - 规范化前缀: "base64|XXXX"（send_api 统一格式）
         - 纯 base64 字符串
         - 已解码的 bytes
+
+        注意：``send_voice`` 走 ``send_media`` → ``normalize_base64``，实际下发
+        的 voice 段 data 一定带 ``base64|`` 前缀。早期实现漏了这一步，会把前缀
+        当成数据解码，产出损坏字节——表现为「只显示 [语音] 占位、无音频」。
 
         Returns:
             音频字节；解码失败返回空 bytes。
@@ -1279,23 +1346,46 @@ class DesktopPetAdapter(BaseAdapter):
             return bytes(data)
         if not isinstance(data, str):
             return b""
+        s = data.strip()
+        if not s:
+            return b""
+        import base64
+
+        if s.startswith("data:"):
+            try:
+                _, b64 = s.split(",", 1)
+                return base64.b64decode(b64)
+            except Exception:
+                logger.warning("Failed to decode voice data URL")
+                return b""
+
+        if s.startswith("base64|"):
+            s = s[len("base64|"):].strip()
+
         try:
-            import base64
-            return base64.b64decode(data.strip())
+            return base64.b64decode(s)
         except Exception:
+            logger.warning(
+                f"Failed to decode voice base64 (len={len(s)}, head={s[:16]!r})"
+            )
             return b""
 
     def _request_chat_history(self) -> None:
         """异步拉取私聊 stream 历史并通过 out_queue 推给 chat_window。"""
         if not self._loop:
             return
-        self._loop.create_task(self._fetch_and_send_history())
+        with self._history_epoch_lock:
+            epoch = self._history_epoch
+        self._loop.create_task(self._fetch_and_send_history(epoch))
 
-    async def _fetch_and_send_history(self) -> None:
+    async def _fetch_and_send_history(self, epoch: int = -1) -> None:
         """从 StreamManager 拉历史消息，封装成 chat_window 可识别的格式。
 
-        在 _context_clear_lock 内完成 DB 查询 + 消息处理 + 入队，
-        确保「查询-入队」与「清屏-排空队列」互斥，消除竞态窗口。
+        在 _context_clear_lock 内完成 DB 查询 + 消息处理，
+        确保「查询」与「清屏」互斥。
+
+        入队前再次比对 ``epoch``：清屏会递增纪元，因此清屏前发起的回读
+        即使已在锁内查到旧数据，也会在入队前被识别为过期并丢弃。
 
         查询结果为空时也发送 load_chat_history（空列表）——chat_window
         侧会对空列表执行清屏，防止残留气泡与新消息叠加出重复。
@@ -1320,8 +1410,16 @@ class DesktopPetAdapter(BaseAdapter):
                     else:
                         msgs = result
                     history: list[dict[str, Any]] = []
+                    # 本进程内的清屏时间戳：即使核心的清屏标记未生效
+                    # （或清屏发生在 DB 查询之后），也不把旧消息渲染回窗口。
+                    # 仅过滤「展示用历史」，不触碰任何记忆/入库逻辑。
+                    local_clear_ts = self._history_clear_ts
                     for m in (msgs or []):
                         # 字段名按主程序 Messages 表结构
+                        m_time = getattr(m, "time", None)
+                        if local_clear_ts and isinstance(m_time, (int, float)) \
+                                and m_time <= local_clear_ts:
+                            continue
                         role = "bot" if getattr(m, "sender_role", "") == "bot" else "user"
                         content = getattr(m, "processed_plain_text", None) or getattr(m, "content", "") or getattr(m, "text", "") or ""
                         if isinstance(content, list):
@@ -1337,18 +1435,34 @@ class DesktopPetAdapter(BaseAdapter):
                             continue
                         history.append({"role": role, "text": content, "reply_to": ""})
                     # 无论是否为空都发送：空列表触发 chat_window 清屏
-                    self._out_queue.put({"action": "load_chat_history", "messages": history})
+                    # 入队前比对纪元：清屏后发起的回读才允许渲染
+                    with self._history_epoch_lock:
+                        current_epoch = self._history_epoch
+                    if epoch >= 0 and epoch != current_epoch:
+                        logger.info(
+                            f"Discard stale history fetch (epoch {epoch} != {current_epoch}), "
+                            f"{len(history)} msg(s)"
+                        )
+                        return
+                    self._out_queue.put({
+                        "action": "load_chat_history",
+                        "messages": history,
+                        "epoch": current_epoch,
+                    })
             except Exception:
                 logger.exception("Failed to fetch stream messages")
                 return
         except Exception:
             logger.exception("Failed to fetch chat history")
 
-    async def _handle_clear_context(self) -> None:
+    async def _handle_clear_context(self, epoch: int = -1) -> None:
         """处理清屏请求：清除桌宠私聊流的 AI 对话上下文。
 
-        在 _context_clear_lock 内完成 DB 清屏 + 排空 out_queue 中的 load_chat_history，
-        确保与 _fetch_and_send_history 的「查询-入队」互斥。
+        在 _context_clear_lock 内完成 DB 清屏，确保与 _fetch_and_send_history
+        的「查询」步骤互斥；入队阶段的竞态由 ``epoch`` 纪元比对兜底。
+
+        Args:
+            epoch: 发起清屏时递增的纪元号；-1 表示内部调用（不参与比对）。
         """
         try:
             from src.core.managers.stream_manager import get_stream_manager
@@ -1362,7 +1476,7 @@ class DesktopPetAdapter(BaseAdapter):
             sm = get_stream_manager()
             async with self._context_clear_lock:
                 await sm.clear_stream_context(stream_id)
-                # 排空 out_queue 中的 load_chat_history（防止竞态：fetch 在 clear 之前入队的旧消息）
+                # 排空 out_queue 中清屏前入队的 load_chat_history
                 drained: list[dict[str, Any]] = []
                 while True:
                     try:
@@ -1373,6 +1487,14 @@ class DesktopPetAdapter(BaseAdapter):
                         break
                 for msg in drained:
                     self._out_queue.put(msg)
+            # 清屏完成后补发一次空历史，确保窗口最终状态为空
+            with self._history_epoch_lock:
+                current_epoch = self._history_epoch
+            self._out_queue.put({
+                "action": "load_chat_history",
+                "messages": [],
+                "epoch": current_epoch,
+            })
             logger.info(f"Stream context cleared for desktop_pet stream: {stream_id}")
         except Exception:
             logger.exception("Failed to clear stream context")
@@ -1541,24 +1663,31 @@ class DesktopPetAdapter(BaseAdapter):
         if isinstance(meta, dict):
             source = meta.get("source", "")
 
+        cfg_tts = getattr(self._config, "tts", None) if self._config else None
+        tts_enabled = bool(cfg_tts is not None and getattr(cfg_tts, "enabled", False))
+        auto_synthesize = bool(getattr(cfg_tts, "auto_synthesize_text", True)) if cfg_tts else False
+
+        # 语音段没有文本时，给气泡一个可读占位（否则窗口只剩 [语音] 空壳）
+        if voice_bytes and not text:
+            text = "[语音]"
+
         # 路由到 chat_window 或 pet 气泡（voice_bytes 同时传给 chat 显示语音气泡）
         self._route_out_message(text, role="bot", reply_to=reply_to, emoji_bytes=emoji_bytes, voice_bytes=voice_bytes)
 
         # 先分配本条回复的序号（无论走 voice 段还是自合成都要用）
         needs_voice = bool(voice_bytes) or bool(
-            text and self._config and getattr(self._config, "tts", None)
-            and self._config.tts.enabled
+            text and tts_enabled and auto_synthesize
         )
         tts_seq = self._next_tts_seq() if needs_voice else -1
 
         # 可选：收到新回复时打断未播完的语音队列
         # 关键：flush 消息携带本条回复的序号，GUI 侧据此重定位期望序号，
         # 否则 flush 与 play_tts 之间会因 _tts_seq_counter 已递增而误丢新音频
-        if needs_voice and self._config and getattr(self._config, "tts", None) \
-                and bool(getattr(self._config.tts, "interrupt_on_new_reply", False)):
+        if needs_voice and cfg_tts \
+                and bool(getattr(cfg_tts, "interrupt_on_new_reply", False)):
             self._out_queue.put({"action": "flush_tts", "next_seq": tts_seq})
 
-        # 播放 AI 生成的语音消息（来自 GenerateVoiceAction 等）
+        # 播放模型主动生成的语音（来自 tts_voice_action / GenerateVoiceAction 等）
         if voice_bytes and self._loop is not None:
             self._out_queue.put({
                 "action": "play_tts",
@@ -1566,9 +1695,9 @@ class DesktopPetAdapter(BaseAdapter):
                 "seq": tts_seq,
             })
 
-        # 异步触发 TTS 合成（非阻塞，不延迟消息显示）
-        # 如果已有 voice 音频（AI 已合成），跳过桌宠自己的 TTS 合成以避免双重音频
-        if text and not voice_bytes and self._config and getattr(self._config, "tts", None) and self._config.tts.enabled and self._loop is not None:
+        # 异步触发桌宠内置 TTS 合成（非阻塞，不延迟消息显示）
+        # 如果已有 voice 音频（模型主动调用了 TTS 工具），跳过自合成避免双重音频
+        if text and not voice_bytes and tts_enabled and auto_synthesize and self._loop is not None:
             self._loop.create_task(self._synthesize_and_queue_tts(text, tts_seq))
 
         # 截图回复写回用户私聊 stream 历史

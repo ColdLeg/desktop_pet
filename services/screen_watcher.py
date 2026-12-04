@@ -37,6 +37,48 @@ if TYPE_CHECKING:
     from ..config import DesktopPetConfig
 
 
+# 「模型声称没收到图片」的典型话术特征。命中即视为识图失败，
+# 不能把它当作屏幕描述投递给聊天流。
+_NO_IMAGE_PHRASES: tuple[str, ...] = (
+    "没有上传",
+    "未上传",
+    "没有收到",
+    "未收到",
+    "没有看到图片",
+    "看不到图片",
+    "无法看到图片",
+    "只显示了",
+    "仅显示了",
+    "no image",
+    "not received",
+    "didn't receive",
+    "did not receive",
+    "no actual image",
+    "please upload",
+)
+
+
+def _looks_like_no_image_reply(text: str) -> bool:
+    """判断模型返回的是不是「没收到图片」的抱怨话术。
+
+    这类回复的共同点是同时提到「图片」和「没收到/只看到文字」。
+    只匹配单边特征会误伤正常描述（例如「图片中显示了…」），所以要求
+    命中短语本身，且文本里确实出现「图片 / image」相关词。
+
+    Args:
+        text: 模型返回的原始文本。
+
+    Returns:
+        True 表示这是「没收到图片」的回复，应视为识别失败。
+    """
+    if not text:
+        return False
+    lowered = text.lower()
+    if "图片" not in text and "image" not in lowered:
+        return False
+    return any(phrase in lowered for phrase in _NO_IMAGE_PHRASES)
+
+
 class ScreenWatcherService(BaseService):
     """定时截图主动监控服务。"""
 
@@ -177,17 +219,21 @@ class ScreenWatcherService(BaseService):
         else:
             await self._tick_single()
 
-    async def _tick_single(self) -> None:
-        """单张模式（旧行为，``burst_enabled=false`` 时使用）。"""
+    async def _tick_single(self) -> bool:
+        """单张模式（旧行为，``burst_enabled=false`` 时使用）。
+
+        Returns:
+            True 表示截图并识别成功、已投递；False 表示任一步失败。
+        """
         cfg = self._config
         if not cfg or not self._adapter:
-            return
+            return False
 
         # 1. 请求 GUI 线程截图
         png_bytes = await self._request_screenshot()
         if not png_bytes:
             self._log.warning("Screenshot returned empty, skip tick")
-            return
+            return False
 
         # 2. 缩放到长边 1080p
         scaled_bytes = self._scale_to_1080p(png_bytes)
@@ -203,9 +249,40 @@ class ScreenWatcherService(BaseService):
         description = await self._recognize_with_vlm(filepath or scaled_bytes, vlm_prompt)
         if not description:
             self._log.info("VLM returned empty, skip sending message")
-            return
+            return False
 
         await self._publish_description(description)
+        return True
+
+    async def capture_now(self) -> bool:
+        """用户主动触发的即时截图（菜单 / 聊天窗口按钮）。
+
+        与定时监控完全解耦：
+        - 不受 ``enabled``（定时监控开关）与休眠状态限制；
+        - 不受 ``burst_enabled`` 影响，固定走「单张 → 缩放 → VLM」轻量路径；
+        - 失败时静默记日志并返回 False。
+
+        复用 ``_tick_single`` 的完整链路（存盘 / 识别 / reminder / 投递），
+        因此用户主动截图与定时截图的后续处理完全一致。
+
+        Returns:
+            True 表示截图并识别成功、已投递给核心；False 表示失败。
+        """
+        # 定时监控关闭时 self._config 可能仍是 None，这里补一次读取
+        if self._config is None:
+            self._config = self._get_config()
+        if not self._config or not self._adapter:
+            self._log.warning("capture_now: service not ready")
+            return False
+
+        self._log.info("Manual screenshot triggered by user")
+        try:
+            success = await self._tick_single()
+        except Exception:
+            self._log.error("capture_now failed", exc_info=True)
+            return False
+        self._log.info(f"Manual screenshot finished (success={success})")
+        return success
 
     async def _tick_burst(self) -> None:
         """多帧模式：连拍 → 变化筛选 → 拼图 → VLM。"""
@@ -516,8 +593,12 @@ class ScreenWatcherService(BaseService):
     async def _recognize_with_vlm(self, source: Any, prompt: str) -> str:
         """调用主程序 MediaManager 识别图片，返回描述文本。
 
-        请求失败（异常或返回空）时按配置指数退避重试，重试次数与间隔
-        来自 ``screen_watcher.vlm_*`` 配置项，每次失败都会记录日志。
+        请求失败（异常、返回空、或返回"没看到图片"之类的话术）时按配置
+        指数退避重试，重试次数与间隔来自 ``screen_watcher.vlm_*`` 配置项。
+
+        发送前会先按 ``vlm_max_image_side`` / ``vlm_max_image_bytes`` 归整图片
+        —— 体积过大的图片会被服务端静默丢弃，模型只会看到文本占位符，
+        从而回出"您似乎还没有上传实际的图片"这类话术。
 
         Args:
             source: 截图文件路径或 PNG bytes。
@@ -532,6 +613,10 @@ class ScreenWatcherService(BaseService):
             self._log.warning("media_manager not available")
             return ""
 
+        cfg = self._config
+        max_side = max(256, int(getattr(cfg.screen_watcher, "vlm_max_image_side", 1568))) if cfg else 1568
+        max_bytes = max(256 * 1024, int(getattr(cfg.screen_watcher, "vlm_max_image_bytes", 4 * 1024 * 1024))) if cfg else 4 * 1024 * 1024
+
         # 读取图片数据（只需读一次，重试复用）
         try:
             if isinstance(source, str) and os.path.isfile(source):
@@ -539,13 +624,20 @@ class ScreenWatcherService(BaseService):
                     raw_data = f.read()
             else:
                 raw_data = source if isinstance(source, (bytes, bytearray)) else bytes(source)
-            from src.core.utils.base64_helper import base64_encode_bytes
-            base64_data = base64_encode_bytes(raw_data)
         except Exception:
             self._log.error("Failed to read screenshot data for VLM", exc_info=True)
             return ""
 
-        cfg = self._config
+        # 归整体积/尺寸，避免服务端静默丢图
+        # 返回 data URL（带正确 MIME），因为可能被转成 JPEG，
+        # 若只传裸 base64，核心会按 image/png 断言，导致解码头与内容不符。
+        media_data = self._prepare_image_for_vlm(raw_data, max_side, max_bytes)
+        if not media_data:
+            self._log.error("Failed to prepare image for VLM (unreadable or empty)")
+            return ""
+
+        base64_data = media_data
+
         max_retries = max(0, int(getattr(cfg.screen_watcher, "vlm_max_retries", 3))) if cfg else 3
         base_delay = max(0.0, float(getattr(cfg.screen_watcher, "vlm_retry_delay", 3.0))) if cfg else 3.0
         backoff = max(1.0, float(getattr(cfg.screen_watcher, "vlm_retry_backoff", 2.0))) if cfg else 2.0
@@ -563,15 +655,19 @@ class ScreenWatcherService(BaseService):
                 if hasattr(result, "__await__"):
                     result = await result
                 text = str(result or "").strip()
-                if text:
-                    if attempt > 1:
-                        self._log.info(
-                            f"VLM recognize succeeded on attempt {attempt}/{total_attempts} "
-                            f"({len(text)} chars)"
-                        )
-                    return text
-                # 空结果视作失败，进入重试
-                raise ValueError("VLM returned empty result")
+                if not text:
+                    raise ValueError("VLM returned empty result")
+                # 模型声称没收到图片 → 视为失败（重试仍可能拿到可用图）
+                if _looks_like_no_image_reply(text):
+                    raise ValueError(
+                        f"VLM reported no image received: {text[:80]!r}"
+                    )
+                if attempt > 1:
+                    self._log.info(
+                        f"VLM recognize succeeded on attempt {attempt}/{total_attempts} "
+                        f"({len(text)} chars)"
+                    )
+                return text
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -591,6 +687,106 @@ class ScreenWatcherService(BaseService):
                     await asyncio.sleep(delay)
 
         return ""
+
+    def _prepare_image_for_vlm(self, raw: bytes, max_side: int, max_bytes: int) -> str:
+        """把图片归整到视觉模型可接受的大小，返回 data URL 字符串。
+
+        规则（按顺序）：
+        1. 单边超过 ``max_side`` → 等比缩小；
+        2. 编码后仍超过 ``max_bytes`` → 先降分辨率重试，再转 JPEG 降质量；
+        3. Pillow 不可用或解码失败 → 原样按 image/png 返回。
+
+        **必须返回带 MIME 的 data URL**：归整后可能是 JPEG，若只给裸 base64，
+        核心会按 image/png 组装，模型侧解码头与内容不符 → 丢图。
+
+        Args:
+            raw: 原始图片字节（PNG/JPEG 等）。
+            max_side: 单边像素上限。
+            max_bytes: 编码后字节上限。
+
+        Returns:
+            ``data:image/xxx;base64,...`` 字符串；输入为空时返回空字符串。
+        """
+        import base64 as _base64
+
+        def _data_url(data: bytes, mime: str) -> str:
+            return f"data:{mime};base64,{_base64.b64encode(data).decode('ascii')}"
+
+        if not raw:
+            return ""
+
+        try:
+            from PIL import Image
+        except ImportError:
+            # Pillow 不可用：按 PNG 原样送出
+            mime = "image/jpeg" if raw[:2] == b"\xff\xd8" else "image/png"
+            return _data_url(raw, mime)
+
+        try:
+            img = Image.open(io.BytesIO(raw))
+            img.load()
+        except Exception:
+            mime = "image/jpeg" if raw[:2] == b"\xff\xd8" else "image/png"
+            return _data_url(raw, mime)
+
+        try:
+            original_size = (img.width, img.height)
+            original_len = len(raw)
+
+            # 1) 单边上限
+            longest = max(img.width, img.height)
+            if longest > max_side:
+                scale = max_side / longest
+                img = img.resize(
+                    (max(1, int(img.width * scale)), max(1, int(img.height * scale))),
+                    Image.LANCZOS,
+                )
+
+            # GIF 等动图统一转 PNG 静态首帧（VLM 不需要动图）
+            has_alpha = img.mode in ("RGBA", "LA", "P")
+
+            # 2) PNG 优先（无损）
+            png_buf = io.BytesIO()
+            (img if has_alpha else img.convert("RGB")).save(
+                png_buf, format="PNG", optimize=False, compress_level=6
+            )
+            png_data = png_buf.getvalue()
+            if len(png_data) <= max_bytes:
+                if len(png_data) != original_len or original_size != (img.width, img.height):
+                    self._log.debug(
+                        f"VLM image normalized: {original_size} {original_len}B "
+                        f"-> {img.size} {len(png_data)}B"
+                    )
+                return _data_url(png_data, "image/png")
+
+            # 3) 逐步降分辨率 + JPEG 降质量
+            candidate = png_data
+            for scale in (0.75, 0.6, 0.5, 0.4, 0.3):
+                cur = img.resize(
+                    (max(1, int(img.width * scale)), max(1, int(img.height * scale))),
+                    Image.LANCZOS,
+                )
+                for quality in (85, 75, 65):
+                    buf = io.BytesIO()
+                    cur.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+                    candidate = buf.getvalue()
+                    if len(candidate) <= max_bytes:
+                        self._log.info(
+                            f"VLM image compressed: {original_size} {original_len}B "
+                            f"-> {cur.size} {len(candidate)}B (jpeg q={quality})"
+                        )
+                        return _data_url(candidate, "image/jpeg")
+
+            # 兜底：返回最后一次（已明显缩小的）JPEG
+            self._log.warning(
+                f"VLM image still above {max_bytes}B after compression, "
+                f"using best effort {len(candidate)}B"
+            )
+            return _data_url(candidate, "image/jpeg")
+        except Exception:
+            self._log.warning("Failed to normalize image for VLM, using raw bytes", exc_info=True)
+            mime = "image/jpeg" if raw[:2] == b"\xff\xd8" else "image/png"
+            return _data_url(raw, mime)
 
     def _purge_all_snapshots(self, snapshot_dir: str) -> None:
         """删除 snapshot_dir 下所有 PNG 文件。"""

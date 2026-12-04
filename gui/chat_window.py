@@ -374,6 +374,7 @@ class ChatWindow(QWidget):
     offset_changed = Signal(QPoint)
     visibility_changed = Signal(bool)
     clear_context_requested = Signal()
+    screenshot_requested = Signal()
 
     WIN_TITLE = "MoFox 桌宠"
     WIN_WIDTH = 380
@@ -617,6 +618,11 @@ class ChatWindow(QWidget):
             f.setFamilies(self._font_ui.split(","))
             f.setPixelSize(max(9, int(13 * self._scale * self._font_scale)))
             self._clear_btn.setFont(f)
+        if hasattr(self, "_screenshot_btn") and self._screenshot_btn:
+            f = QFont()
+            f.setFamilies(self._font_ui.split(","))
+            f.setPixelSize(max(9, int(13 * self._scale * self._font_scale)))
+            self._screenshot_btn.setFont(f)
         self.update()
 
     # ---- 构建 UI ----
@@ -654,6 +660,18 @@ class ChatWindow(QWidget):
         self._title_label.setFont(title_font)
         title_layout.addWidget(self._title_label)
         title_layout.addStretch()
+
+        self._screenshot_btn = QPushButton("截图")
+        self._screenshot_btn.setObjectName("clear_btn")
+        self._screenshot_btn.setFixedSize(int(28 * self._scale), int(28 * self._scale))
+        self._screenshot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        shot_font = QFont()
+        shot_font.setFamilies(self._font_ui.split(","))
+        shot_font.setPixelSize(max(9, int(13 * self._scale * self._font_scale)))
+        self._screenshot_btn.setFont(shot_font)
+        self._screenshot_btn.setToolTip("截取当前屏幕并让桌宠看一眼")
+        self._screenshot_btn.clicked.connect(self.screenshot_requested.emit)
+        title_layout.addWidget(self._screenshot_btn)
 
         self._clear_btn = QPushButton("清屏")
         self._clear_btn.setObjectName("clear_btn")

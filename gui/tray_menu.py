@@ -52,6 +52,7 @@ class TrayManager(QObject):
     action_toggle_bilibili = Signal(bool)
     action_toggle_manual_sleep = Signal(bool)
     action_toggle_voice_input = Signal(bool)
+    action_screenshot = Signal()
 
     # 硬编码托盘属性
     TOOLTIP = "MoFox 桌面宠物"
@@ -127,6 +128,14 @@ class TrayManager(QObject):
         托盘菜单和桌宠右键菜单都复用此方法。子菜单：透明度、Pet/Chat、配色。
         聊天入口由单击桌宠承担（chat_toggled），菜单不再单独提供聊天项。
         """
+        menu.addSeparator()
+
+        # 主动截屏（独立于定时监控，点击即截一张交给桌宠看一眼）
+        screenshot_act = QAction("截图看一眼", menu)
+        screenshot_act.setToolTip("截取当前屏幕并让桌宠识别描述")
+        screenshot_act.triggered.connect(self.action_screenshot.emit)
+        menu.addAction(screenshot_act)
+
         menu.addSeparator()
 
         # 透明度子菜单

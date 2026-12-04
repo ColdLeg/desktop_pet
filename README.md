@@ -14,11 +14,13 @@
 - **剪贴板监控** — 检测剪贴板变化，内容注入 system reminder。
 - **日/夜循环** — 根据时间切换昼夜模式，状态注入 system reminder。
 - **屏幕监控（多帧拼图）** — 定时连拍多张截图，按画面变化量筛选后拼成一张网格图交给 VLM 识别，画面静止时自动跳过以省 token。
+- **主动截屏** — 菜单栏「截图看一眼」与聊天窗口「截图」按钮，随时截一张交给桌宠识别；与定时监控解耦（监控关闭或休眠时依然可用）。
 - **多 bot 隔离** — 通过 `user_qq_id` 配置隔离不同用户的对话上下文。
-- **系统托盘 / 右键菜单** — 主题化菜单：显示/隐藏、透明度、配色方案、字号、位置模式、主动休眠、B站弹幕、语音输入、退出。
-- **TTS 语音合成** — 桌宠回复文字的同时，异步调用 TTS HTTP Server 合成语音并**顺位播放**（多段语音依次播完，不互相截断）。
+- **系统托盘 / 右键菜单** — 主题化菜单：截图、显示/隐藏、透明度、配色方案、字号、位置模式、主动休眠、B站弹幕、语音输入、退出。
+- **TTS 语音合成** — 桌宠回复文字的同时，异步调用 TTS HTTP Server 合成语音并**顺位播放**（多段语音依次播完，不互相截断）；模型主动调用 TTS 工具时自动跳过自合成。
 - **语音输入（ASR）** — 菜单开启后录音，自动断句并调用模型转文字，静音几秒后以用户名义发送。
 - **B 站直播弹幕** — 内置弹幕接入，可菜单开关，弹幕形成独立群聊流并显示在聊天窗口。
+- **清屏即清屏** — 清屏后重新打开聊天窗口不会回显旧消息（纪元 + 本地时间戳双重过滤，不影响记忆/入库）。
 
 ## 安装
 
@@ -159,6 +161,8 @@ pip install "websockets>=12.0" "httpx>=0.27.0" "brotli>=1.1.0"
 | `vlm_max_retries` | int | 3 | 识图请求失败后的最大重试次数（0 不重试） |
 | `vlm_retry_delay` | float | 3.0 | 首次重试等待（秒），后续指数退避 |
 | `vlm_retry_backoff` | float | 2.0 | 退避倍数 |
+| `vlm_max_image_side` | int | 1568 | 送给识图模型的图片单边上限（像素），超出等比缩小 |
+| `vlm_max_image_bytes` | int | 4 MB | 编码后字节上限，超出自动缩放/转 JPEG |
 | `burst_enabled` | bool | true | 启用多帧连拍 + 变化筛选 + 拼图（**关闭则回到单张模式**） |
 | `burst_frames` | int | 6 | 每次 tick 连拍张数（2–12） |
 | `burst_interval` | float | 2.0 | 连拍间隔（秒，0.5–10） |
@@ -181,12 +185,23 @@ pip install "websockets>=12.0" "httpx>=0.27.0" "brotli>=1.1.0"
 
 > 变化打分算法移植自 [dsh-see-now](plugins/dsh-see-now) 的 `src/cuts.js`（AGPL-3.0）。
 
-**单张流程**（`burst_enabled = false`）：
+**单张流程**（`burst_enabled = false`，也是**主动截屏**走的路径）：
 1. 定时截取桌宠中心所在屏的当前画面
 2. 等比缩放到长边 1080p
 3. 保存到 `snapshot_dir`，计数 +1，达上限批量删除
 4. 调用 `MediaManager.recognize_media` 走 VLM 识别
 5. 识别结果注入 reminder 并投递消息
+
+**主动截屏**（菜单「截图看一眼」/ 聊天窗口「截图」按钮）：
+- 直接调用 `ScreenWatcherService.capture_now()` → 复用上面的单张链路
+- **不受** `enabled`、休眠状态、`burst_enabled` 影响，随时可用
+- 失败只记日志，不打扰用户
+
+**发送前图片归整**（防服务端静默丢图）：
+- 单边超 `vlm_max_image_side` → 等比缩小
+- 编码后超 `vlm_max_image_bytes` → 逐档降分辨率 + 转 JPEG 降质量
+- 始终以 `data:image/xxx;base64,...` 形式发送（带正确 MIME）
+- 模型回复疑似「没收到图片」时视为失败并重试（`_looks_like_no_image_reply`）
 
 > **注**：VLM 需在主程序配置 `vlm` 模型集；未配置时识别返回空，跳过本次。
 
@@ -202,6 +217,7 @@ pip install "websockets>=12.0" "httpx>=0.27.0" "brotli>=1.1.0"
 | `volume` | float | 0.8 | TTS 语音播放音量（0.0~1.0） |
 | `queue_max_items` | int | 8 | 待播语音队列上限（超出丢弃最早的） |
 | `interrupt_on_new_reply` | bool | false | 收到新回复时清空未播完的队列（开启即打断播报） |
+| `auto_synthesize_text` | bool | true | 文字回复是否自动合成语音；关闭后只播放模型主动调用 TTS 工具的语音 |
 
 **TTS 流程**：
 1. 桌宠回复文字消息时，文字立即显示到 GUI
@@ -216,6 +232,17 @@ pip install "websockets>=12.0" "httpx>=0.27.0" "brotli>=1.1.0"
 - GUI 侧按序号串行消费：`seq == next_seq` 就绪入队，`seq > next_seq` 暂存等待，`seq < next_seq` 丢弃
 - 合成失败时仍发送空音频占位，推进序号，避免队列永久卡住
 - 乱序缓冲 5 秒未推进时触发看门狗，强制跳到最小序号恢复播放
+
+**自合成与工具调用的关系**：
+
+| 场景 | 行为 |
+|------|------|
+| 模型纯文字回复 | `auto_synthesize_text=true` 时自动合成并播放 |
+| 模型主动调用 TTS 工具（`tts_voice_action`） | 直接播放其 voice 段，**跳过自合成**，避免双重音频 |
+| `auto_synthesize_text=false` | 纯文字不出声，只有工具调用的语音会播 |
+
+> voice 段的数据格式为 `base64|<b64>`（`send_media` 的规范化前缀），
+> 解码时必须先剥离前缀，否则会得到损坏字节——表现就是「只有 `[语音]` 占位、没有声音」。
 
 > **注**：需启用 `tts_http_server` 插件，并至少安装一个 TTS provider 插件（如 `tts_voice_plugin-neo`）。
 
@@ -276,6 +303,7 @@ pip install "websockets>=12.0" "httpx>=0.27.0" "brotli>=1.1.0"
 | bot 回复带表情包 | 进 chat 历史（即使消息气泡关闭，见 `show_emoji_in_chat`） | pet 气泡显示图片 |
 | bot 回复带语音 | 进 chat 历史（语音气泡可播放） | pet 气泡显示 `[语音]` 占位 |
 | 截图触发 bot 回复 | 进 chat 历史 + 写回私聊 stream | 进 pet 气泡 + 写回私聊 stream |
+| 主动截屏（菜单/按钮） | 同上（走截图 stream 群聊路径） | 同上 |
 | 语音输入（ASR） | 以用户消息形式进入聊天流 | 同上（不影响路由） |
 | 错误反馈 | 进 chat 历史 + 写日志 | 进 pet 气泡 + 写日志 |
 
@@ -344,7 +372,59 @@ desktop_pet/
 - MoFox 插件系统（BaseAdapter、BasePlugin、BaseService）
 - 主程序复用：`MediaManager`（VLM/ASR 识别）、`StreamManager`（消息持久化）、`get_system_reminder_store`（上下文注入）
 
+### 线程模型
+
+```
+[asyncio 线程]                     [GUI 线程]
+DesktopPetAdapter                  QApplication + PetWindow
+  ├─ _in_queue  ←───────┐          ├─ QTimer(100ms) → _poll_out_queue
+  ├─ _out_queue ────────┼─────────→├─ VoiceRecorder (QAudioSource)
+  ├─ _poll_in_queue     │          ├─ TTS 顺位播放队列 (QMediaPlayer)
+  └─ services/*.py      └──────────┘
+```
+
+- **跨线程只通过 `queue.Queue` 通信**，不共享可变状态
+- GUI 线程发起的异步操作（语音输入开关、主动截屏）必须用
+  `loop.call_soon_threadsafe(loop.create_task, coro)`，不能直接 `create_task`
+- Qt 音频对象（`QAudioSource` / `QMediaPlayer`）有线程亲和性，只能在 GUI 线程创建
+
+### 清屏实现
+
+清屏涉及三个层次，缺一不可：
+
+1. **核心层** — `StreamManager.clear_stream_context()` 清内存上下文 + 写 `context_cleared_at` 时间戳
+2. **读取层** — `get_stream_messages()` 默认按 `context_cleared_at` 过滤（`respect_clear_time=True`）
+3. **展示层** — 桌宠内部三重防护：
+   - `_history_epoch` 纪元：清屏时递增，进行中的回读入队前比对，过期丢弃
+   - `_history_clear_ts` 本地时间戳：过滤 `time <= clear_ts` 的消息
+   - `chat_window.load_history([])` 空列表也执行清空
+
+> 以上只影响「展示用历史」，**不触碰任何记忆/入库逻辑**。
+
 ## 更新日志
+
+### 2026-12-04
+
+#### 主动截屏
+- `screen_watcher.py` 新增 `capture_now()`：用户主动触发的即时截图
+  - 复用单张链路，但**不受** `enabled` / 休眠 / `burst_enabled` 限制
+  - `_tick_single()` 返回值改为 `bool`，便于判断成功与否
+- `tray_menu.py` 新增 `action_screenshot` + 菜单项「截图看一眼」
+- `chat_window.py` 新增 `screenshot_requested` 信号 + 标题栏「截图」按钮
+- `plugin.py` 新增 `_request_manual_screenshot()` 统一处理两个入口（线程安全投递）
+
+#### TTS 与工具调用冲突修复
+- 修复 `_decode_voice_data` 不剥离 `base64|` 前缀的 bug
+  - 这是「模型调 TTS 只有 `[语音]` 占位、无声音」的根因
+  - 与之前修 `_decode_emoji_data` 是同一类问题，当时漏了 voice
+- 新增 `tts.auto_synthesize_text` 配置：可关闭文字自动转语音
+- 语音段无文本时补 `[语音]` 占位，避免空气泡
+
+#### 清屏可靠性
+- `stream_manager.get_stream_messages()` 支持 `respect_clear_time`，默认遵循 `context_cleared_at`
+- 桌宠侧引入 `_history_epoch` 纪元 + `_history_clear_ts` 本地时间戳双重过滤
+- 清屏时立即下发空历史，并在清屏完成后补发一次
+- 修复 `_fetch_and_send_history` 中「清屏前发起的回读」把旧消息塞回窗口的竞态
 
 ### 2026-11-16
 
@@ -405,16 +485,17 @@ desktop_pet/
 
 #### Voice 消息处理
 - `_send_platform_message` 新增 `voice` 类型 message_segment 解码与播放
-- 新增 `_decode_voice_data` 静态方法：base64 解码音频数据（逻辑同 `_decode_emoji_data`，不支持 data URL 格式）
-- voice 音频解码后通过 `out_queue` 以 `play_tts` action 发送到 GUI 线程播放，复用已有 `_play_tts_audio` 方法
+- 新增 `_decode_voice_data` 静态方法
+  （注：当时未处理 `base64|` 前缀，该缺陷已在 2026-12-04 修复）
+- voice 音频解码后通过 `out_queue` 以 `play_tts` action 发送到 GUI 线程播放
 - 当消息同时包含 text 和 voice 时，跳过桌宠自己的 TTS 合成（`not voice_bytes` 条件），避免双重音频
 - 修复 `_send_platform_message` 入口日志打印完整 envelope（含 base64 音频数据）导致日志膨胀
 - 修复 `_write_back_to_private_stream` 中 `add_sent_message_to_history` 返回协程时未 await
 
 ### 2026-07-10
 
-#### Voice 消息处理
-- 新增哔哩哔哩直播系统（参考言柒的bilibili_live_adapter https://github.com/tt-P607/bilibili_live_adapter）
+#### B 站直播弹幕接入
+- 新增哔哩哔哩直播系统（参考言柒的 bilibili_live_adapter https://github.com/tt-P607/bilibili_live_adapter）
 
 ## 📄 开源协议
 
